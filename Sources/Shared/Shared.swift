@@ -59,15 +59,26 @@ enum Store {
         load().first { $0.id.uuidString == id }
     }
 
+    static func write(_ connections: [Connection]) throws {
+        try JSONEncoder().encode(connections).write(to: url, options: .atomic)
+    }
+
     /// Saves the connections and makes the Files app show exactly these locations.
     static func save(_ connections: [Connection]) async throws {
-        try JSONEncoder().encode(connections).write(to: url, options: .atomic)
-        let ids = Set(connections.map(\.id.uuidString))
-        for domain in try await NSFileProviderManager.domains() where !ids.contains(domain.identifier.rawValue) {
+        try write(connections)
+        let wanted = Dictionary(uniqueKeysWithValues: connections.map { ($0.id.uuidString, $0.domain) })
+        var existing: Set<String> = []
+        for domain in try await NSFileProviderManager.domains() {
+            let id = domain.identifier.rawValue
+            if let want = wanted[id], want.displayName == domain.displayName {
+                existing.insert(id)
+                continue
+            }
+            // Adding a domain again keeps its old name, so a renamed one is removed first.
             try await NSFileProviderManager.remove(domain)
-            Keys.delete(UUID(uuidString: domain.identifier.rawValue))
+            if wanted[id] == nil { Keys.delete(UUID(uuidString: id)) }
         }
-        for c in connections { try await NSFileProviderManager.add(c.domain) }
+        for (id, domain) in wanted where !existing.contains(id) { try await NSFileProviderManager.add(domain) }
     }
 }
 

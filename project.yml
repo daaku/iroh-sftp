@@ -26,6 +26,12 @@ packages:
 targetTemplates:
   Shared:
     platform: iOS
+    settings:
+      INFOPLIST_KEY_NSLocalNetworkUsageDescription: Connects directly to servers on your local network.
+    attributes:
+      SystemCapabilities:
+        com.apple.ApplicationGroups.iOS:
+          enabled: 1
     dependencies:
       - package: IrohLib
       - package: swift-nio

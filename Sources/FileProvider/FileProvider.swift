@@ -71,6 +71,9 @@ final class FileProviderExtension: NSFileProviderExtension, @unchecked Sendable 
         try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
         try await run { sftp, _ in
             let attrs = try await sftp.stat(path)
+            if attrs.isDir {
+                return try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+            }
             let local = try? FileManager.default.attributesOfItem(atPath: url.path)
             if let local, (local[.size] as? NSNumber)?.uint64Value == attrs.size,
                 (local[.modificationDate] as? Date) == attrs.modified

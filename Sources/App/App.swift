@@ -22,7 +22,7 @@ final class Model {
     func update(_ c: Connection) {
         guard let i = connections.firstIndex(where: { $0.id == c.id }), connections[i] != c else { return }
         connections[i] = c
-        save()
+        do { try Store.write(connections) } catch { self.error = error.localizedDescription }
     }
 
     func add() -> Connection {
@@ -142,6 +142,7 @@ struct ConnectionEditor: View {
         .navigationBarTitleDisplayMode(.inline)
         .onAppear { publicKey = Keys.publicKey(c) }
         .onChange(of: c) { model.update(c) }
+        .onDisappear { model.save() }
     }
 
     private func generateKey() {
