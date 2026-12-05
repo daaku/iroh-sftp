@@ -57,7 +57,9 @@ as `ASC_KEY_PATH`, `ASC_KEY_ID` and `ASC_ISSUER_ID`.
 
 1. Run `iroh-ssh server --persist` on the server and note the endpoint id.
 2. In the app, add a connection: endpoint id, user, optionally a directory and relays.
-3. Copy its public key into the server's `~/.ssh/authorized_keys`.
+3. Copy its key's public key into the server's `~/.ssh/authorized_keys`. Keys are
+   named and shared: new connections use the Default key, and a connection can
+   pick another or generate its own.
 4. Test the connection, which also pins the ssh host key.
 5. Browse it under Locations in the Files app.
 

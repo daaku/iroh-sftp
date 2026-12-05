@@ -3,68 +3,123 @@ import SwiftUI
 @main
 struct IrohSFTPApp: App {
     var body: some Scene {
-        WindowGroup { ConnectionList() }
+        WindowGroup { Root() }
     }
 }
 
 @MainActor @Observable
 final class Model {
-    var connections = Store.load()
+    var config = Store.load()
     var error: String?
 
-    func save() {
-        let connections = connections
-        Task {
-            do { try await Store.save(connections) } catch { self.error = error.localizedDescription }
+    init() {
+        // First launch: create the default key and drop any Files locations left from older versions.
+        if config.keys.isEmpty {
+            _ = newKey("Default", .p384)
+            save()
         }
     }
 
-    func update(_ c: Connection) {
-        guard let i = connections.firstIndex(where: { $0.id == c.id }), connections[i] != c else { return }
-        connections[i] = c
-        do { try Store.write(connections) } catch { self.error = error.localizedDescription }
+    /// Saves and updates the Files locations, for changes that affect them.
+    func save() {
+        let config = config
+        Task {
+            do { try await Store.save(config) } catch { self.error = error.localizedDescription }
+        }
     }
 
-    func add() -> Connection {
-        let c = Connection()
-        do { try Keys.generate(c.id, c.keyType) } catch { self.error = error.localizedDescription }
-        connections.append(c)
+    private func write() {
+        do { try Store.write(config) } catch { self.error = error.localizedDescription }
+    }
+
+    func update(_ c: Connection) {
+        guard let i = config.connections.firstIndex(where: { $0.id == c.id }), config.connections[i] != c else { return }
+        config.connections[i] = c
+        write()
+    }
+
+    func update(_ k: SSHKey) {
+        guard let i = config.keys.firstIndex(where: { $0.id == k.id }), config.keys[i] != k else { return }
+        config.keys[i] = k
+        write()
+    }
+
+    func addConnection() -> Connection {
+        var c = Connection()
+        c.keyID = config.keys.first?.id
+        config.connections.append(c)
         save()
         return c
     }
+
+    func newKey(_ name: String, _ type: KeyType) -> SSHKey? {
+        do {
+            let key = try Keys.generate(name, type)
+            config.keys.append(key)
+            write()
+            return key
+        } catch {
+            self.error = error.localizedDescription
+            return nil
+        }
+    }
+
+    func users(of key: SSHKey) -> [Connection] {
+        config.connections.filter { $0.keyID == key.id }
+    }
+
+    func delete(_ key: SSHKey) {
+        Keys.delete(key)
+        config.keys.removeAll { $0.id == key.id }
+        write()
+    }
 }
 
-struct ConnectionList: View {
+enum Route: Hashable {
+    case connection(UUID), keys, key(UUID)
+}
+
+struct Root: View {
     @State private var model = Model()
-    @State private var path: [Connection.ID] = []
+    @State private var path: [Route] = []
 
     var body: some View {
         NavigationStack(path: $path) {
             List {
-                ForEach(model.connections) { c in
-                    NavigationLink(value: c.id) {
-                        VStack(alignment: .leading) {
-                            Text(c.title)
-                            Text(c.user.isEmpty ? c.endpointID : "\(c.user)@\(c.endpointID)")
-                                .font(.caption.monospaced()).foregroundStyle(.secondary).lineLimit(1)
+                Section("Connections") {
+                    ForEach(model.config.connections) { c in
+                        NavigationLink(value: Route.connection(c.id)) {
+                            VStack(alignment: .leading) {
+                                Text(c.title)
+                                Text(c.user.isEmpty ? c.endpointID : "\(c.user)@\(c.endpointID)")
+                                    .font(.caption.monospaced()).foregroundStyle(.secondary).lineLimit(1)
+                            }
                         }
                     }
+                    .onDelete { model.config.connections.remove(atOffsets: $0); model.save() }
+                    if model.config.connections.isEmpty {
+                        Text("Add an iroh-ssh server to browse it in the Files app.").foregroundStyle(.secondary)
+                    }
                 }
-                .onDelete { model.connections.remove(atOffsets: $0); model.save() }
-            }
-            .overlay {
-                if model.connections.isEmpty {
-                    ContentUnavailableView(
-                        "No Connections", systemImage: "externaldrive.connected.to.line.below",
-                        description: Text("Add an iroh-ssh server to browse it in the Files app."))
+                Section {
+                    NavigationLink(value: Route.keys) { Label("Keys", systemImage: "key") }
                 }
             }
             .navigationTitle("iroh sftp")
             .toolbar {
-                Button("Add", systemImage: "plus") { path.append(model.add().id) }
+                Button("Add", systemImage: "plus") { path.append(.connection(model.addConnection().id)) }
             }
-            .navigationDestination(for: Connection.ID.self) { id in
-                if let c = model.connections.first(where: { $0.id == id }) { ConnectionEditor(model: model, c: c) }
+            .navigationDestination(for: Route.self) { route in
+                switch route {
+                case .connection(let id):
+                    if let c = model.config.connections.first(where: { $0.id == id }) {
+                        ConnectionEditor(model: model, c: c)
+                    }
+                case .keys:
+                    KeyList(model: model, path: $path)
+                case .key(let id):
+                    if let k = model.config.keys.first(where: { $0.id == id }) { KeyEditor(model: model, k: k) }
+                }
             }
             .alert(
                 "Error", isPresented: .init(get: { model.error != nil }, set: { if !$0 { model.error = nil } })
@@ -78,7 +133,6 @@ struct ConnectionList: View {
 struct ConnectionEditor: View {
     let model: Model
     @State var c: Connection
-    @State private var publicKey: String?
     @State private var status: String?
     @State private var testing = false
 
@@ -108,16 +162,16 @@ struct ConnectionEditor: View {
             .textInputAutocapitalization(.never).autocorrectionDisabled()
 
             Section {
-                Picker("Type", selection: $c.keyType) {
-                    ForEach(KeyType.allCases, id: \.self) { Text($0.label) }
+                Picker("Key", selection: $c.keyID) {
+                    if c.keyID == nil { Text("None").tag(UUID?.none) }
+                    ForEach(model.config.keys) { Text($0.name).tag(Optional($0.id)) }
                 }
-                .onChange(of: c.keyType) { generateKey() }
-                if let publicKey {
-                    Text(publicKey).font(.caption.monospaced()).textSelection(.enabled)
-                    ShareLink(item: publicKey)
-                    Button("Copy Public Key", systemImage: "doc.on.doc") { UIPasteboard.general.string = publicKey }
+                if let key = try? model.config.key(for: c) { PublicKeyRows(key: key) }
+                Menu("Generate Key for This Connection", systemImage: "key") {
+                    ForEach(KeyType.allCases, id: \.self) { type in
+                        Button(type.label) { if let key = model.newKey(c.title, type) { c.keyID = key.id } }
+                    }
                 }
-                Button("Generate New Key", systemImage: "key", role: .destructive) { generateKey() }
             } header: {
                 Text("Key")
             } footer: {
@@ -140,28 +194,20 @@ struct ConnectionEditor: View {
         }
         .navigationTitle(c.title)
         .navigationBarTitleDisplayMode(.inline)
-        .onAppear { publicKey = Keys.publicKey(c) }
         .onChange(of: c) { model.update(c) }
         .onDisappear { model.save() }
-    }
-
-    private func generateKey() {
-        do {
-            try Keys.generate(c.id, c.keyType)
-            publicKey = Keys.publicKey(c)
-        } catch {
-            status = error.localizedDescription
-        }
     }
 
     private func test() {
         testing = true
         status = nil
         let c = c
+        let key = try? model.config.key(for: c)
         Task {
             do {
+                guard let key else { throw SSHError("no key selected") }
                 let start = ContinuousClock.now
-                let sftp = try await c.connect()
+                let sftp = try await c.connect(key)
                 defer { Task { await sftp.close() } }
                 let dir = try await sftp.realpath(c.directory)
                 let count = try await sftp.list(dir).count
@@ -171,6 +217,82 @@ struct ConnectionEditor: View {
                 status = "Failed: \(error.localizedDescription)"
             }
             testing = false
+        }
+    }
+}
+
+struct KeyList: View {
+    let model: Model
+    @Binding var path: [Route]
+
+    var body: some View {
+        List {
+            Section {
+                ForEach(model.config.keys) { key in
+                    let users = model.users(of: key).count
+                    NavigationLink(value: Route.key(key.id)) {
+                        VStack(alignment: .leading) {
+                            Text(key.name)
+                            Text("\(key.type.label), used by \(users) connection\(users == 1 ? "" : "s")")
+                                .font(.caption).foregroundStyle(.secondary)
+                        }
+                    }
+                    .deleteDisabled(users > 0)
+                }
+                .onDelete { offsets in
+                    for key in offsets.map({ model.config.keys[$0] }) { model.delete(key) }
+                }
+            } footer: {
+                Text("Keys in use by a connection can't be deleted.")
+            }
+        }
+        .navigationTitle("Keys")
+        .toolbar {
+            Menu("Add", systemImage: "plus") {
+                ForEach(KeyType.allCases, id: \.self) { type in
+                    Button(type.label) {
+                        if let key = model.newKey("Key \(model.config.keys.count + 1)", type) {
+                            path.append(.key(key.id))
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+struct KeyEditor: View {
+    let model: Model
+    @State var k: SSHKey
+
+    var body: some View {
+        Form {
+            Section {
+                TextField("Name", text: $k.name)
+                LabeledContent("Type", value: k.type.label)
+            }
+            Section("Public Key") { PublicKeyRows(key: k) }
+            let users = model.users(of: k)
+            if !users.isEmpty {
+                Section("Used By") { ForEach(users) { Text($0.title) } }
+            }
+        }
+        .navigationTitle(k.name.isEmpty ? "Key" : k.name)
+        .navigationBarTitleDisplayMode(.inline)
+        .onChange(of: k) { model.update(k) }
+    }
+}
+
+struct PublicKeyRows: View {
+    let key: SSHKey
+
+    var body: some View {
+        if let publicKey = Keys.publicKey(key) {
+            Text(publicKey).font(.caption.monospaced()).textSelection(.enabled)
+            ShareLink(item: publicKey)
+            Button("Copy Public Key", systemImage: "doc.on.doc") { UIPasteboard.general.string = publicKey }
+        } else {
+            Text("Missing from the keychain.").foregroundStyle(.secondary)
         }
     }
 }

@@ -256,8 +256,11 @@ actor Remote {
     private func connect(_ id: String) async throws -> (SFTPClient, String) {
         if let session, let result = try? await session.value, result.0.isActive { return result }
         let task = Task {
-            guard let c = Store.connection(id) else { throw NSFileProviderError(.noSuchItem) }
-            let sftp = try await c.connect()
+            let config = Store.load()
+            guard let c = config.connections.first(where: { $0.id.uuidString == id }) else {
+                throw NSFileProviderError(.noSuchItem)
+            }
+            let sftp = try await c.connect(config.key(for: c))
             return (sftp, try await sftp.realpath(c.directory))
         }
         session = task

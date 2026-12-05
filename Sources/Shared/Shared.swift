@@ -20,6 +20,13 @@ enum KeyType: String, Codable, CaseIterable, Sendable {
     }
 }
 
+/// A key kept in the keychain under its id, shared by any number of connections.
+struct SSHKey: Codable, Identifiable, Hashable, Sendable {
+    var id = UUID()
+    var name: String
+    var type: KeyType
+}
+
 struct Connection: Codable, Identifiable, Hashable, Sendable {
     var id = UUID()
     var name = ""
@@ -28,7 +35,7 @@ struct Connection: Codable, Identifiable, Hashable, Sendable {
     var directory = ""
     var relays: [String] = []
     var relayToken = ""
-    var keyType = KeyType.p384
+    var keyID: UUID?
     var hostKey: String?
 
     var title: String { name.isEmpty ? (endpointID.isEmpty ? "New Connection" : String(endpointID.prefix(10))) : name }
@@ -38,35 +45,40 @@ struct Connection: Codable, Identifiable, Hashable, Sendable {
             identifier: .init(id.uuidString), displayName: title, pathRelativeToDocumentStorage: id.uuidString)
     }
 
-    func connect() async throws -> SFTPClient {
+    func connect(_ key: SSHKey) async throws -> SFTPClient {
         try await SFTPClient.connect(
-            user: user, key: Keys.privateKey(id, keyType), hostKey: hostKey, transport: irohTransport())
+            user: user, key: Keys.privateKey(key), hostKey: hostKey, transport: irohTransport())
+    }
+}
+
+struct Config: Codable, Sendable {
+    var keys: [SSHKey] = []
+    var connections: [Connection] = []
+
+    func key(for c: Connection) throws -> SSHKey {
+        guard let key = keys.first(where: { $0.id == c.keyID }) else { throw SSHError("no key selected") }
+        return key
     }
 }
 
 enum Store {
     static let group = Bundle.main.object(forInfoDictionaryKey: "AppGroup") as! String
     static var url: URL {
-        FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: group)!
-            .appending(path: "connections.json")
+        FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: group)!.appending(path: "config.json")
     }
 
-    static func load() -> [Connection] {
-        (try? JSONDecoder().decode([Connection].self, from: Data(contentsOf: url))) ?? []
+    static func load() -> Config {
+        (try? JSONDecoder().decode(Config.self, from: Data(contentsOf: url))) ?? Config()
     }
 
-    static func connection(_ id: String) -> Connection? {
-        load().first { $0.id.uuidString == id }
+    static func write(_ config: Config) throws {
+        try JSONEncoder().encode(config).write(to: url, options: .atomic)
     }
 
-    static func write(_ connections: [Connection]) throws {
-        try JSONEncoder().encode(connections).write(to: url, options: .atomic)
-    }
-
-    /// Saves the connections and makes the Files app show exactly these locations.
-    static func save(_ connections: [Connection]) async throws {
-        try write(connections)
-        let wanted = Dictionary(uniqueKeysWithValues: connections.map { ($0.id.uuidString, $0.domain) })
+    /// Saves the config and makes the Files app show exactly its connections as locations.
+    static func save(_ config: Config) async throws {
+        try write(config)
+        let wanted = Dictionary(uniqueKeysWithValues: config.connections.map { ($0.id.uuidString, $0.domain) })
         var existing: Set<String> = []
         for domain in try await NSFileProviderManager.domains() {
             let id = domain.identifier.rawValue
@@ -76,7 +88,6 @@ enum Store {
             }
             // Adding a domain again keeps its old name, so a renamed one is removed first.
             try await NSFileProviderManager.remove(domain)
-            if wanted[id] == nil { Keys.delete(UUID(uuidString: id)) }
         }
         for (id, domain) in wanted where !existing.contains(id) { try await NSFileProviderManager.add(domain) }
     }
@@ -84,7 +95,8 @@ enum Store {
 
 /// Private keys live in the keychain shared through the app group.
 enum Keys {
-    static func generate(_ id: UUID, _ type: KeyType) throws {
+    static func generate(_ name: String, _ type: KeyType) throws -> SSHKey {
+        let key = SSHKey(name: name, type: type)
         let data: Data =
             switch type {
             case .p384: P384.Signing.PrivateKey().rawRepresentation
@@ -95,35 +107,35 @@ enum Keys {
                         nil, kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly, .privateKeyUsage, nil)!
                 ).dataRepresentation
             }
-        delete(id)
-        var query = query(id)
+        var query = query(key.id)
         query[kSecValueData] = data
         query[kSecAttrAccessible] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
         try check(SecItemAdd(query as CFDictionary, nil))
+        return key
     }
 
-    static func privateKey(_ id: UUID, _ type: KeyType) throws -> NIOSSHPrivateKey {
-        var query = query(id)
+    static func privateKey(_ key: SSHKey) throws -> NIOSSHPrivateKey {
+        var query = query(key.id)
         query[kSecReturnData] = true
         var result: CFTypeRef?
         try check(SecItemCopyMatching(query as CFDictionary, &result))
         let data = result as! Data
-        return switch type {
+        return switch key.type {
         case .p384: try NIOSSHPrivateKey(p384Key: .init(rawRepresentation: data))
         case .ed25519: try NIOSSHPrivateKey(ed25519Key: .init(rawRepresentation: data))
         case .secureEnclave: try NIOSSHPrivateKey(secureEnclaveP256Key: .init(dataRepresentation: data))
         }
     }
 
-    /// The public key in authorized_keys format.
-    static func publicKey(_ c: Connection) -> String? {
-        guard let key = try? privateKey(c.id, c.keyType) else { return nil }
-        return String(openSSHPublicKey: key.publicKey) + " iroh-sftp"
+    /// The public key in authorized_keys format, commented with the key's name.
+    static func publicKey(_ key: SSHKey) -> String? {
+        guard let privateKey = try? privateKey(key) else { return nil }
+        let comment = key.name.filter { !$0.isWhitespace }
+        return String(openSSHPublicKey: privateKey.publicKey) + " " + (comment.isEmpty ? "iroh-sftp" : comment)
     }
 
-    static func delete(_ id: UUID?) {
-        guard let id else { return }
-        SecItemDelete(query(id) as CFDictionary)
+    static func delete(_ key: SSHKey) {
+        SecItemDelete(query(key.id) as CFDictionary)
     }
 
     private static func query(_ id: UUID) -> [CFString: Any] {
