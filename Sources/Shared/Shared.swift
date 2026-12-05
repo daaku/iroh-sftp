@@ -1,0 +1,200 @@
+import CryptoKit
+import FileProvider
+import Foundation
+import IrohLib
+import NIOCore
+import NIOFoundationCompat
+import NIOPosix
+import NIOSSH
+import Security
+
+enum KeyType: String, Codable, CaseIterable, Sendable {
+    case p384, secureEnclave, ed25519
+
+    var label: String {
+        switch self {
+        case .p384: "P-384"
+        case .secureEnclave: "Secure Enclave P-256"
+        case .ed25519: "Ed25519"
+        }
+    }
+}
+
+struct Connection: Codable, Identifiable, Hashable, Sendable {
+    var id = UUID()
+    var name = ""
+    var endpointID = ""
+    var user = ""
+    var directory = ""
+    var relays: [String] = []
+    var relayToken = ""
+    var keyType = KeyType.p384
+    var hostKey: String?
+
+    var title: String { name.isEmpty ? (endpointID.isEmpty ? "New Connection" : String(endpointID.prefix(10))) : name }
+
+    var domain: NSFileProviderDomain {
+        NSFileProviderDomain(
+            identifier: .init(id.uuidString), displayName: title, pathRelativeToDocumentStorage: id.uuidString)
+    }
+
+    func connect() async throws -> SFTPClient {
+        try await SFTPClient.connect(
+            user: user, key: Keys.privateKey(id, keyType), hostKey: hostKey, transport: irohTransport())
+    }
+}
+
+enum Store {
+    static let group = Bundle.main.object(forInfoDictionaryKey: "AppGroup") as! String
+    static var url: URL {
+        FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: group)!
+            .appending(path: "connections.json")
+    }
+
+    static func load() -> [Connection] {
+        (try? JSONDecoder().decode([Connection].self, from: Data(contentsOf: url))) ?? []
+    }
+
+    static func connection(_ id: String) -> Connection? {
+        load().first { $0.id.uuidString == id }
+    }
+
+    /// Saves the connections and makes the Files app show exactly these locations.
+    static func save(_ connections: [Connection]) async throws {
+        try JSONEncoder().encode(connections).write(to: url, options: .atomic)
+        let ids = Set(connections.map(\.id.uuidString))
+        for domain in try await NSFileProviderManager.domains() where !ids.contains(domain.identifier.rawValue) {
+            try await NSFileProviderManager.remove(domain)
+            Keys.delete(UUID(uuidString: domain.identifier.rawValue))
+        }
+        for c in connections { try await NSFileProviderManager.add(c.domain) }
+    }
+}
+
+/// Private keys live in the keychain shared through the app group.
+enum Keys {
+    static func generate(_ id: UUID, _ type: KeyType) throws {
+        let data: Data =
+            switch type {
+            case .p384: P384.Signing.PrivateKey().rawRepresentation
+            case .ed25519: Curve25519.Signing.PrivateKey().rawRepresentation
+            case .secureEnclave:
+                try SecureEnclave.P256.Signing.PrivateKey(
+                    accessControl: SecAccessControlCreateWithFlags(
+                        nil, kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly, .privateKeyUsage, nil)!
+                ).dataRepresentation
+            }
+        delete(id)
+        var query = query(id)
+        query[kSecValueData] = data
+        query[kSecAttrAccessible] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+        try check(SecItemAdd(query as CFDictionary, nil))
+    }
+
+    static func privateKey(_ id: UUID, _ type: KeyType) throws -> NIOSSHPrivateKey {
+        var query = query(id)
+        query[kSecReturnData] = true
+        var result: CFTypeRef?
+        try check(SecItemCopyMatching(query as CFDictionary, &result))
+        let data = result as! Data
+        return switch type {
+        case .p384: try NIOSSHPrivateKey(p384Key: .init(rawRepresentation: data))
+        case .ed25519: try NIOSSHPrivateKey(ed25519Key: .init(rawRepresentation: data))
+        case .secureEnclave: try NIOSSHPrivateKey(secureEnclaveP256Key: .init(dataRepresentation: data))
+        }
+    }
+
+    /// The public key in authorized_keys format.
+    static func publicKey(_ c: Connection) -> String? {
+        guard let key = try? privateKey(c.id, c.keyType) else { return nil }
+        return String(openSSHPublicKey: key.publicKey) + " iroh-sftp"
+    }
+
+    static func delete(_ id: UUID?) {
+        guard let id else { return }
+        SecItemDelete(query(id) as CFDictionary)
+    }
+
+    private static func query(_ id: UUID) -> [CFString: Any] {
+        [
+            kSecClass: kSecClassGenericPassword, kSecAttrService: "ssh-key", kSecAttrAccount: id.uuidString,
+            kSecAttrAccessGroup: Store.group, kSecUseDataProtectionKeychain: true,
+        ]
+    }
+
+    private static func check(_ status: OSStatus) throws {
+        guard status == errSecSuccess else {
+            throw SSHError(SecCopyErrorMessageString(status, nil) as String? ?? "keychain error \(status)")
+        }
+    }
+}
+
+// MARK: iroh
+
+extension Connection {
+    static let alpn = Data("/iroh/ssh".utf8)
+
+    /// Reaches the server through iroh-ssh, handing NIO one end of a socket pair and
+    /// copying the other end to and from an iroh stream.
+    func irohTransport() -> Transport {
+        let c = self
+        return { initializer in
+            let relays = c.relays.map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+            var relayMode: RelayMode?
+            if !relays.isEmpty {
+                let map = RelayMap.empty()
+                for url in relays {
+                    try map.insert(config: RelayConfig(url: url, authToken: c.relayToken.isEmpty ? nil : c.relayToken))
+                }
+                relayMode = RelayMode.custom(map: map)
+            }
+            let endpoint = try await Endpoint.bind(options: EndpointOptions(preset: presetN0(), relayMode: relayMode))
+            do {
+                let id = try EndpointId.fromString(s: c.endpointID.trimmingCharacters(in: .whitespaces))
+                let conn = try await endpoint.connect(
+                    addr: EndpointAddr(id: id, relayUrl: nil, addresses: []), alpn: Self.alpn)
+                let stream = try await conn.openBi()
+
+                var fds: [Int32] = [0, 0]
+                guard socketpair(AF_UNIX, SOCK_STREAM, 0, &fds) == 0 else { throw SSHError("socketpair failed") }
+                let bootstrap = ClientBootstrap(group: MultiThreadedEventLoopGroup.singleton)
+                let pipe = try await bootstrap.withConnectedSocket(fds[1]) { ch in
+                    ch.eventLoop.makeCompletedFuture {
+                        try NIOAsyncChannel<ByteBuffer, ByteBuffer>(wrappingChannelSynchronously: ch)
+                    }
+                }
+                Task {
+                    try? await pipe.executeThenClose { inbound, outbound in
+                        await withTaskGroup { group in
+                            group.addTask {
+                                let recv = stream.recv()
+                                while let data = try? await recv.read(sizeLimit: 64 * 1024), !data.isEmpty {
+                                    guard (try? await outbound.write(ByteBuffer(data: data))) != nil else { break }
+                                }
+                                outbound.finish()
+                            }
+                            group.addTask {
+                                let send = stream.send()
+                                do {
+                                    for try await buf in inbound { try await send.writeAll(buf: Data(buffer: buf)) }
+                                } catch {}
+                                try? await send.finish()
+                            }
+                        }
+                    }
+                    try? conn.close(errorCode: 0, reason: Data("done".utf8))
+                    try? await endpoint.close()
+                }
+                do {
+                    return try await bootstrap.channelInitializer(initializer).withConnectedSocket(fds[0]).get()
+                } catch {
+                    close(fds[0])  // ends the copying task above
+                    throw error
+                }
+            } catch {
+                try? await endpoint.close()
+                throw error
+            }
+        }
+    }
+}

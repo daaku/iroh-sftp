@@ -24,3 +24,41 @@ iroh-sftp is an iOS application that enables adding one or more ssh-over-iroh ba
 - Dont be too verbose in documenting/commenting/coding. Prefer terseness.
 - Value simplicity
 - Write everything using/requiring the latest version of Swift, iOS and the third party libraries
+
+## Layout
+
+- `Sources/Shared/SFTP.swift`: sftp v3 client over swift-nio-ssh, transport agnostic
+- `Sources/Shared/Shared.swift`: connection config, keys, iroh transport, Files locations
+- `Sources/App/App.swift`: SwiftUI app to add, edit and test connections
+- `Sources/FileProvider/FileProvider.swift`: the non-replicated File Provider extension
+- `project.yml`: XcodeGen spec, `Makefile`: headless builds
+
+## Build
+
+Needs Xcode 26 and `brew install xcodegen`.
+
+```sh
+make build                                  # compile, unsigned
+make install TEAM=ABCDE12345 DEVICE=<udid>  # build for and install on a connected device
+make ipa TEAM=ABCDE12345                     # signed build/IrohSFTP.ipa
+```
+
+Device UDIDs come from `xcrun xctrace list devices`, the team id is the OU of
+your Apple Development certificate. A free Apple ID signed in to Xcode works,
+with apps expiring after 7 days.
+
+Bundle ids and the app group derive from `PREFIX` (default `org.daaku`). Signing
+is automatic, through the Xcode account or an App Store Connect API key passed
+as `ASC_KEY_PATH`, `ASC_KEY_ID` and `ASC_ISSUER_ID`.
+
+## Use
+
+1. Run `iroh-ssh server --persist` on the server and note the endpoint id.
+2. In the app, add a connection: endpoint id, user, optionally a directory and relays.
+3. Copy its public key into the server's `~/.ssh/authorized_keys`.
+4. Test the connection, which also pins the ssh host key.
+5. Browse it under Locations in the Files app.
+
+Secure Enclave keys are P-256 only, as the Secure Enclave doesn't support P-384.
+Files are identified by their server path, and folder listings always come live
+from the server.

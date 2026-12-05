@@ -1,0 +1,75 @@
+name: IrohSFTP
+options:
+  deploymentTarget:
+    iOS: "26.0"
+  createIntermediateGroups: true
+settings:
+  base:
+    SWIFT_VERSION: "6.0"
+    BUNDLE_PREFIX: org.daaku
+    APP_GROUP: group.$(BUNDLE_PREFIX).irohsftp
+    CODE_SIGN_STYLE: Automatic
+    MARKETING_VERSION: "1.0"
+    CURRENT_PROJECT_VERSION: "1"
+    TARGETED_DEVICE_FAMILY: "1,2"
+    GENERATE_INFOPLIST_FILE: true
+packages:
+  IrohLib:
+    url: https://github.com/n0-computer/iroh-ffi
+    from: 1.2.0
+  swift-nio:
+    url: https://github.com/apple/swift-nio
+    from: 2.105.3
+  swift-nio-ssh:
+    url: https://github.com/apple/swift-nio-ssh
+    from: 0.15.3
+targetTemplates:
+  Shared:
+    platform: iOS
+    dependencies:
+      - package: IrohLib
+      - package: swift-nio
+        products: [NIOCore, NIOPosix, NIOFoundationCompat, NIOConcurrencyHelpers]
+      - package: swift-nio-ssh
+        product: NIOSSH
+targets:
+  IrohSFTP:
+    type: application
+    templates: [Shared]
+    sources: [Sources/App, Sources/Shared]
+    scheme: {}
+    dependencies:
+      - target: FilesExtension
+    settings:
+      PRODUCT_BUNDLE_IDENTIFIER: $(BUNDLE_PREFIX).irohsftp
+      INFOPLIST_KEY_CFBundleDisplayName: iroh sftp
+      INFOPLIST_KEY_UILaunchScreen_Generation: true
+      INFOPLIST_KEY_UIApplicationSceneManifest_Generation: true
+    info:
+      path: Generated/App.plist
+      properties:
+        AppGroup: $(APP_GROUP)
+    entitlements:
+      path: Generated/App.entitlements
+      properties:
+        com.apple.security.application-groups: [$(APP_GROUP)]
+  FilesExtension:
+    type: app-extension
+    templates: [Shared]
+    sources: [Sources/FileProvider, Sources/Shared]
+    settings:
+      PRODUCT_BUNDLE_IDENTIFIER: $(BUNDLE_PREFIX).irohsftp.fileprovider
+      INFOPLIST_KEY_CFBundleDisplayName: iroh sftp
+    info:
+      path: Generated/FileProvider.plist
+      properties:
+        AppGroup: $(APP_GROUP)
+        NSExtension:
+          NSExtensionPointIdentifier: com.apple.fileprovider-nonui
+          NSExtensionPrincipalClass: $(PRODUCT_MODULE_NAME).FileProviderExtension
+          NSExtensionFileProviderDocumentGroup: $(APP_GROUP)
+          NSExtensionFileProviderSupportsEnumeration: true
+    entitlements:
+      path: Generated/FileProvider.entitlements
+      properties:
+        com.apple.security.application-groups: [$(APP_GROUP)]
