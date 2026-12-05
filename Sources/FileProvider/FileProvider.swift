@@ -260,7 +260,7 @@ actor Remote {
             guard let c = config.connections.first(where: { $0.id.uuidString == id }) else {
                 throw NSFileProviderError(.noSuchItem)
             }
-            let sftp = try await c.connect(config.key(for: c))
+            let sftp = try await c.connect(config.key(for: c)).sftp
             return (sftp, try await sftp.realpath(c.directory))
         }
         session = task

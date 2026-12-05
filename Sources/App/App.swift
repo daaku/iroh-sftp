@@ -135,6 +135,9 @@ struct ConnectionEditor: View {
     @State var c: Connection
     @State private var status: String?
     @State private var testing = false
+    @State private var paths: [String] = []
+    @State private var direct: Bool?
+    @State private var watch: Task<Void, Never>?
 
     var body: some View {
         Form {
@@ -191,32 +194,59 @@ struct ConnectionEditor: View {
                 Button(testing ? "Testing…" : "Test Connection") { test() }.disabled(testing)
                 if let status { Text(status).textSelection(.enabled) }
             }
+
+            if let direct {
+                Section {
+                    LabeledContent("Connection", value: direct ? "Direct" : "Relayed")
+                    ForEach(paths, id: \.self) { Text($0).font(.caption.monospaced()) }
+                } header: {
+                    Text("iroh")
+                } footer: {
+                    Text("Watched for 30 seconds after a test, as a direct path can take a few seconds to set up.")
+                }
+            }
         }
         .navigationTitle(c.title)
         .navigationBarTitleDisplayMode(.inline)
         .onChange(of: c) { model.update(c) }
-        .onDisappear { model.save() }
+        .onDisappear {
+            watch?.cancel()
+            model.save()
+        }
     }
 
     private func test() {
+        watch?.cancel()
         testing = true
         status = nil
+        direct = nil
         let c = c
         let key = try? model.config.key(for: c)
-        Task {
+        watch = Task {
+            defer { testing = false }
             do {
                 guard let key else { throw SSHError("no key selected") }
                 let start = ContinuousClock.now
-                let sftp = try await c.connect(key)
-                defer { Task { await sftp.close() } }
-                let dir = try await sftp.realpath(c.directory)
-                let count = try await sftp.list(dir).count
-                self.c.hostKey = sftp.hostKey
-                status = "Connected in \((ContinuousClock.now - start).formatted(.units(allowed: [.seconds, .milliseconds]))). \(dir) has \(count) items."
+                let (sftp, iroh) = try await c.connect(key)
+                do {
+                    let dir = try await sftp.realpath(c.directory)
+                    let count = try await sftp.list(dir).count
+                    self.c.hostKey = sftp.hostKey
+                    let time = (ContinuousClock.now - start).formatted(.units(allowed: [.seconds, .milliseconds]))
+                    status = "Connected in \(time). \(dir) has \(count) items."
+                } catch {
+                    status = "Failed: \(error.localizedDescription)"
+                }
+                testing = false
+                for _ in 0..<30 where !Task.isCancelled {
+                    paths = iroh.pathSummary
+                    direct = iroh.isDirect
+                    try? await Task.sleep(for: .seconds(1))
+                }
+                await sftp.close()
             } catch {
                 status = "Failed: \(error.localizedDescription)"
             }
-            testing = false
         }
     }
 }

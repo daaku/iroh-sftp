@@ -2,6 +2,7 @@ import CryptoKit
 import FileProvider
 import Foundation
 import IrohLib
+import NIOConcurrencyHelpers
 import NIOCore
 import NIOFoundationCompat
 import NIOPosix
@@ -45,9 +46,13 @@ struct Connection: Codable, Identifiable, Hashable, Sendable {
             identifier: .init(id.uuidString), displayName: title, pathRelativeToDocumentStorage: id.uuidString)
     }
 
-    func connect(_ key: SSHKey) async throws -> SFTPClient {
-        try await SFTPClient.connect(
-            user: user, key: Keys.privateKey(key), hostKey: hostKey, transport: irohTransport())
+    /// Returns the iroh connection too, to see how the server is reached.
+    func connect(_ key: SSHKey) async throws -> (sftp: SFTPClient, iroh: IrohLib.Connection) {
+        let iroh = NIOLockedValueBox<IrohLib.Connection?>(nil)
+        let sftp = try await SFTPClient.connect(
+            user: user, key: Keys.privateKey(key), hostKey: hostKey,
+            transport: irohTransport { conn in iroh.withLockedValue { $0 = conn } })
+        return (sftp, iroh.withLockedValue { $0 }!)
     }
 }
 
@@ -159,7 +164,7 @@ extension Connection {
 
     /// Reaches the server through iroh-ssh, handing NIO one end of a socket pair and
     /// copying the other end to and from an iroh stream.
-    func irohTransport() -> Transport {
+    func irohTransport(onConnect: @escaping @Sendable (IrohLib.Connection) -> Void) -> Transport {
         let c = self
         return { initializer in
             let relays = c.relays.map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
@@ -176,6 +181,7 @@ extension Connection {
                 let id = try EndpointId.fromString(s: c.endpointID.trimmingCharacters(in: .whitespaces))
                 let conn = try await endpoint.connect(
                     addr: EndpointAddr(id: id, relayUrl: nil, addresses: []), alpn: Self.alpn)
+                onConnect(conn)
                 let stream = try await conn.openBi()
 
                 var fds: [Int32] = [0, 0]
@@ -218,6 +224,18 @@ extension Connection {
                 try? await endpoint.close()
                 throw error
             }
+        }
+    }
+}
+
+extension IrohLib.Connection {
+    /// Whether the selected path goes straight to the server rather than through a relay.
+    var isDirect: Bool { paths().contains { $0.isSelected && $0.isIp } }
+
+    /// One line per network path, the selected one first.
+    var pathSummary: [String] {
+        paths().sorted { $0.isSelected && !$1.isSelected }.map {
+            "\($0.isSelected ? "●" : "○") \($0.isRelay ? "relay" : "direct") \($0.remoteAddr), \($0.rttMs) ms"
         }
     }
 }
