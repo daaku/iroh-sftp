@@ -32,6 +32,8 @@ iroh-sftp is an iOS application that enables adding one or more ssh-over-iroh ba
 - `Sources/App/App.swift`: SwiftUI app to add, edit and test connections
 - `Sources/FileProvider/FileProvider.swift`: the non-replicated File Provider extension
 - `project.yml`: XcodeGen spec, `Makefile`: headless builds
+- `icon.svg`: app icon source, rendered with
+  `rsvg-convert -w 1024 icon.svg | magick - -alpha off Sources/App/Assets.xcassets/AppIcon.appiconset/AppIcon.png`
 
 ## Build
 

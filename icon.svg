@@ -1,0 +1,28 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#14365a"/>
+      <stop offset="1" stop-color="#0b6a6b"/>
+    </linearGradient>
+    <linearGradient id="front" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#ffffff"/>
+      <stop offset="1" stop-color="#e3eef2"/>
+    </linearGradient>
+  </defs>
+  <rect width="1024" height="1024" fill="url(#bg)"/>
+  <!-- folder back with tab -->
+  <path d="M232 276 h196 a40 40 0 0 1 32 16 l36 46 h296 a48 48 0 0 1 48 48 v330 H184 V324 a48 48 0 0 1 48 -48 z" fill="#9fc6d1"/>
+  <!-- folder front -->
+  <rect x="184" y="384" width="656" height="388" rx="52" fill="url(#front)"/>
+  <!-- peer graph -->
+  <g stroke="#0e7c7b" stroke-width="22" stroke-linecap="round">
+    <line x1="372" y1="624" x2="652" y2="532"/>
+    <line x1="372" y1="624" x2="620" y2="688"/>
+    <line x1="652" y1="532" x2="620" y2="688"/>
+  </g>
+  <g fill="#0e7c7b">
+    <circle cx="372" cy="624" r="44"/>
+    <circle cx="652" cy="532" r="38"/>
+    <circle cx="620" cy="688" r="34"/>
+  </g>
+</svg>
