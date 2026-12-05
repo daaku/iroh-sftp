@@ -1,4 +1,5 @@
 import SwiftUI
+import UniformTypeIdentifiers
 
 @main
 struct IrohSFTPApp: App {
@@ -44,12 +45,39 @@ final class Model {
         write()
     }
 
+    /// The key new and imported connections use.
+    var defaultKey: SSHKey? { config.keys.first { $0.name == "Default" } ?? config.keys.first }
+
     func addConnection() -> Connection {
         var c = Connection()
-        c.keyID = config.keys.first?.id
+        c.keyID = defaultKey?.id
         config.connections.append(c)
         save()
         return c
+    }
+
+    /// The connections as JSON, without their keys.
+    func exportJSON() -> Data {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
+        return (try? encoder.encode(config.connections.map { var c = $0; c.keyID = nil; return c })) ?? Data()
+    }
+
+    /// Adds the connections in a JSON export, using the default key. Ones already here are skipped.
+    func importJSON(_ url: URL) {
+        let scoped = url.startAccessingSecurityScopedResource()
+        defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+        do {
+            let existing = Set(config.connections.map(\.id))
+            for var c in try JSONDecoder().decode([Connection].self, from: Data(contentsOf: url))
+            where !existing.contains(c.id) {
+                c.keyID = defaultKey?.id
+                config.connections.append(c)
+            }
+            save()
+        } catch {
+            self.error = "Import failed: \(error.localizedDescription)"
+        }
     }
 
     func newKey(_ name: String, _ type: KeyType) -> SSHKey? {
@@ -82,6 +110,7 @@ enum Route: Hashable {
 struct Root: View {
     @State private var model = Model()
     @State private var path: [Route] = []
+    @State private var importing = false
 
     var body: some View {
         NavigationStack(path: $path) {
@@ -107,7 +136,26 @@ struct Root: View {
             }
             .navigationTitle("iroh sftp")
             .toolbar {
-                Button("Add", systemImage: "plus") { path.append(.connection(model.addConnection().id)) }
+                ToolbarItem(placement: .topBarLeading) {
+                    Menu("More", systemImage: "ellipsis.circle") {
+                        Button("Import Connections…", systemImage: "square.and.arrow.down") { importing = true }
+                        ShareLink(
+                            item: ConnectionsFile(data: model.exportJSON()),
+                            preview: SharePreview("iroh sftp connections")
+                        ) {
+                            Label("Export Connections…", systemImage: "square.and.arrow.up")
+                        }
+                    }
+                }
+                ToolbarItem {
+                    Button("Add", systemImage: "plus") { path.append(.connection(model.addConnection().id)) }
+                }
+            }
+            .fileImporter(isPresented: $importing, allowedContentTypes: [.json]) { result in
+                switch result {
+                case .success(let url): model.importJSON(url)
+                case .failure(let error): model.error = error.localizedDescription
+                }
             }
             .navigationDestination(for: Route.self) { route in
                 switch route {
@@ -127,6 +175,15 @@ struct Root: View {
                 Text(model.error ?? "")
             }
         }
+    }
+}
+
+/// An export of the connections, shared as a JSON file.
+struct ConnectionsFile: Transferable {
+    let data: Data
+
+    static var transferRepresentation: some TransferRepresentation {
+        DataRepresentation(exportedContentType: .json) { $0.data }.suggestedFileName("iroh-sftp.json")
     }
 }
 

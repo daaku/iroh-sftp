@@ -56,6 +56,23 @@ struct Connection: Codable, Identifiable, Hashable, Sendable {
     }
 }
 
+extension Connection {
+    /// Missing fields take their defaults, so hand-written or older exports still import.
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let d = Connection()
+        id = try c.decodeIfPresent(UUID.self, forKey: .id) ?? d.id
+        name = try c.decodeIfPresent(String.self, forKey: .name) ?? d.name
+        endpointID = try c.decodeIfPresent(String.self, forKey: .endpointID) ?? d.endpointID
+        user = try c.decodeIfPresent(String.self, forKey: .user) ?? d.user
+        directory = try c.decodeIfPresent(String.self, forKey: .directory) ?? d.directory
+        relays = try c.decodeIfPresent([String].self, forKey: .relays) ?? d.relays
+        relayToken = try c.decodeIfPresent(String.self, forKey: .relayToken) ?? d.relayToken
+        keyID = try c.decodeIfPresent(UUID.self, forKey: .keyID)
+        hostKey = try c.decodeIfPresent(String.self, forKey: .hostKey)
+    }
+}
+
 struct Config: Codable, Sendable {
     var keys: [SSHKey] = []
     var connections: [Connection] = []
