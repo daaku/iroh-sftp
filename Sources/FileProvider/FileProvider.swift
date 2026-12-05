@@ -5,6 +5,36 @@ import UniformTypeIdentifiers
 /// and file contents are downloaded when opened and uploaded when saved.
 final class FileProviderExtension: NSFileProviderExtension, @unchecked Sendable {
     private let remote = Remote()
+    private let lock = NSLock()
+    private var queue: Uploads?
+
+    private var uploads: Uploads {
+        lock.withLock {
+            if let queue { return queue }
+            let id = domain?.identifier.rawValue ?? "default"
+            let queue = Uploads(list: Store.url.deletingLastPathComponent().appending(path: "uploads-\(id).json"))
+            self.queue = queue
+            return queue
+        }
+    }
+
+    /// Sends the local copy of `path`, if there still is one.
+    private func upload(_ path: String) async throws {
+        guard let url = urlForItem(withPersistentIdentifier: .init(path)),
+            FileManager.default.fileExists(atPath: url.path)
+        else { return }
+        try await run { sftp, _ in
+            try await sftp.upload(url, to: path)
+            if let modified = try await sftp.stat(path).modified {
+                try? FileManager.default.setAttributes([.modificationDate: modified], ofItemAtPath: url.path)
+            }
+        }
+    }
+
+    private func flushUploads() {
+        let uploads = uploads
+        Task { await uploads.flush { [self] in try await self.upload($0) } }
+    }
 
     private var storage: URL {
         let manager = domain.flatMap { NSFileProviderManager(for: $0) } ?? .default
@@ -68,6 +98,8 @@ final class FileProviderExtension: NSFileProviderExtension, @unchecked Sendable 
     override func startProvidingItem(at url: URL) async throws {
         guard let id = persistentIdentifierForItem(at: url) else { throw NSFileProviderError(.noSuchItem) }
         let path = id.rawValue
+        // The local copy has changes the server doesn't have yet.
+        if await uploads.isPending(path) { return }
         try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
         try await run { sftp, _ in
             let attrs = try await sftp.stat(path)
@@ -92,19 +124,21 @@ final class FileProviderExtension: NSFileProviderExtension, @unchecked Sendable 
 
     override func itemChanged(at url: URL) {
         guard let id = persistentIdentifierForItem(at: url) else { return }
+        let uploads = uploads
         Task {
-            try? await run { sftp, _ in
-                try await sftp.upload(url, to: id.rawValue)
-                if let modified = try await sftp.stat(id.rawValue).modified {
-                    try? FileManager.default.setAttributes([.modificationDate: modified], ofItemAtPath: url.path)
-                }
-            }
+            await uploads.add(id.rawValue)
+            flushUploads()
         }
     }
 
     override func stopProvidingItem(at url: URL) {
-        try? FileManager.default.removeItem(at: url)
-        Task { try? await providePlaceholder(at: url) }
+        guard let id = persistentIdentifierForItem(at: url) else { return }
+        let uploads = uploads
+        Task {
+            if await uploads.isPending(id.rawValue) { return }
+            try? FileManager.default.removeItem(at: url)
+            try? await providePlaceholder(at: url)
+        }
     }
 
     // MARK: actions
@@ -145,6 +179,7 @@ final class FileProviderExtension: NSFileProviderExtension, @unchecked Sendable 
 
     override func deleteItem(withIdentifier itemIdentifier: NSFileProviderItemIdentifier) async throws {
         let path = itemIdentifier.rawValue
+        await uploads.drop(path)
         try await run { sftp, _ in try await sftp.removeAll(path) }
         if let url = urlForItem(withPersistentIdentifier: itemIdentifier) { try? FileManager.default.removeItem(at: url) }
     }
@@ -152,6 +187,8 @@ final class FileProviderExtension: NSFileProviderExtension, @unchecked Sendable 
     /// Items are identified by path, so a move gives the item a new identifier.
     private func move(_ from: String, to: String) async throws -> NSFileProviderItem {
         try await run { sftp, _ in try await sftp.rename(from, to: to) }
+        await uploads.move(from, to: to)
+        flushUploads()
         if let old = urlForItem(withPersistentIdentifier: .init(from)),
             let new = urlForItem(withPersistentIdentifier: .init(to)),
             FileManager.default.fileExists(atPath: old.path)
@@ -168,7 +205,8 @@ final class FileProviderExtension: NSFileProviderExtension, @unchecked Sendable 
     override func enumerator(for containerItemIdentifier: NSFileProviderItemIdentifier) throws
         -> NSFileProviderEnumerator
     {
-        Enumerator(container: containerItemIdentifier, ext: self)
+        flushUploads()
+        return Enumerator(container: containerItemIdentifier, ext: self)
     }
 
     fileprivate func list(_ container: NSFileProviderItemIdentifier) async throws -> [Item] {
@@ -236,6 +274,72 @@ final class Item: NSObject, NSFileProviderItem, @unchecked Sendable {
         attrs.isDir
             ? [.allowsContentEnumerating, .allowsAddingSubItems, .allowsRenaming, .allowsReparenting, .allowsDeleting]
             : [.allowsReading, .allowsWriting, .allowsRenaming, .allowsReparenting, .allowsDeleting]
+    }
+}
+
+/// Saved files waiting to reach the server, kept on disk so they survive the extension being
+/// stopped. Each is retried with backoff until it's uploaded or its local copy is gone.
+actor Uploads {
+    private let list: URL
+    private var pending: Set<String>
+    private var active: Set<String> = []
+    private var changedAgain: Set<String> = []
+
+    init(list: URL) {
+        self.list = list
+        pending = (try? JSONDecoder().decode(Set<String>.self, from: Data(contentsOf: list))) ?? []
+    }
+
+    func isPending(_ path: String) -> Bool { pending.contains(path) }
+
+    func add(_ path: String) {
+        pending.insert(path)
+        if active.contains(path) { changedAgain.insert(path) }
+        persist()
+    }
+
+    /// Follows a rename of a pending file, or of a folder holding some.
+    func move(_ from: String, to: String) {
+        for path in pending where path == from || path.hasPrefix(from + "/") {
+            pending.remove(path)
+            pending.insert(to + path.dropFirst(from.count))
+        }
+        persist()
+    }
+
+    /// Forgets a deleted file, or a deleted folder's files.
+    func drop(_ path: String) {
+        pending = pending.filter { $0 != path && !$0.hasPrefix(path + "/") }
+        persist()
+    }
+
+    func flush(_ upload: @escaping @Sendable (String) async throws -> Void) {
+        for path in pending where !active.contains(path) {
+            active.insert(path)
+            Task { await run(path, upload) }
+        }
+    }
+
+    private func run(_ path: String, _ upload: @Sendable (String) async throws -> Void) async {
+        var delay = 1.0
+        while pending.contains(path) {
+            changedAgain.remove(path)
+            do {
+                try await upload(path)
+                if !changedAgain.contains(path) {
+                    pending.remove(path)
+                    persist()
+                }
+            } catch {
+                try? await Task.sleep(for: .seconds(delay))
+                delay = min(delay * 2, 300)
+            }
+        }
+        active.remove(path)
+    }
+
+    private func persist() {
+        try? JSONEncoder().encode(pending).write(to: list, options: .atomic)
     }
 }
 
