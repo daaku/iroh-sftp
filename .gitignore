@@ -2,3 +2,4 @@ build/
 IrohSFTP.xcodeproj/
 Generated/
 .DS_Store
+Core/target/

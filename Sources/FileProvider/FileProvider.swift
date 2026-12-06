@@ -24,8 +24,8 @@ final class FileProviderExtension: NSFileProviderExtension, @unchecked Sendable 
             FileManager.default.fileExists(atPath: url.path)
         else { return }
         try await run { sftp, _ in
-            try await sftp.upload(url, to: path)
-            if let modified = try await sftp.stat(path).modified {
+            try await sftp.upload(local: url.path, path: path)
+            if let modified = try await sftp.stat(path: path).modified {
                 try? FileManager.default.setAttributes([.modificationDate: modified], ofItemAtPath: url.path)
             }
         }
@@ -42,17 +42,16 @@ final class FileProviderExtension: NSFileProviderExtension, @unchecked Sendable 
             .resolvingSymlinksInPath()
     }
 
-    private func run<T: Sendable>(_ body: @escaping @Sendable (SFTPClient, String) async throws -> T) async throws -> T {
+    private func run<T: Sendable>(_ body: @escaping @Sendable (Session, String) async throws -> T) async throws -> T {
         do {
             return try await remote.run(domain?.identifier.rawValue ?? "", body)
-        } catch let error as SFTPError {
-            throw switch error.code {
-            case SFTPError.noSuchFile: NSFileProviderError(.noSuchItem)
-            case SFTPError.permissionDenied: CocoaError(.fileWriteNoPermission)
-            default: error
+        } catch let error as SftpError {
+            throw switch error {
+            case .NoSuchFile: NSFileProviderError(.noSuchItem)
+            case .PermissionDenied: CocoaError(.fileWriteNoPermission)
+            case .Connection: NSFileProviderError(.serverUnreachable)
+            case .Failure: error
             }
-        } catch is SSHError {
-            throw NSFileProviderError(.serverUnreachable)
         }
     }
 
@@ -63,7 +62,7 @@ final class FileProviderExtension: NSFileProviderExtension, @unchecked Sendable 
     private func item(_ id: NSFileProviderItemIdentifier) async throws -> Item {
         try await run { sftp, root in
             let path = id == .rootContainer ? root : id.rawValue
-            return Item(path: path, root: root, attrs: try await sftp.stat(path))
+            return Item(path: path, root: root, attrs: try await sftp.stat(path: path))
         }
     }
 
@@ -102,7 +101,7 @@ final class FileProviderExtension: NSFileProviderExtension, @unchecked Sendable 
         if await uploads.isPending(path) { return }
         try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
         try await run { sftp, _ in
-            let attrs = try await sftp.stat(path)
+            let attrs = try await sftp.stat(path: path)
             if attrs.isDir {
                 return try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
             }
@@ -114,7 +113,7 @@ final class FileProviderExtension: NSFileProviderExtension, @unchecked Sendable 
             }
             let temp = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
             defer { try? FileManager.default.removeItem(at: temp) }
-            try await sftp.download(path, to: temp)
+            try await sftp.download(path: path, local: temp.path)
             if let modified = attrs.modified {
                 try FileManager.default.setAttributes([.modificationDate: modified], ofItemAtPath: temp.path)
             }
@@ -147,7 +146,7 @@ final class FileProviderExtension: NSFileProviderExtension, @unchecked Sendable 
         withName directoryName: String, inParentItemIdentifier parentItemIdentifier: NSFileProviderItemIdentifier
     ) async throws -> NSFileProviderItem {
         let path = join(try await path(parentItemIdentifier), directoryName)
-        try await run { sftp, _ in try await sftp.mkdir(path) }
+        try await run { sftp, _ in try await sftp.mkdir(path: path) }
         return try await item(.init(path))
     }
 
@@ -157,7 +156,7 @@ final class FileProviderExtension: NSFileProviderExtension, @unchecked Sendable 
         let path = join(try await path(parentItemIdentifier), fileURL.lastPathComponent)
         let scoped = fileURL.startAccessingSecurityScopedResource()
         defer { if scoped { fileURL.stopAccessingSecurityScopedResource() } }
-        try await run { sftp, _ in try await sftp.upload(fileURL, to: path) }
+        try await run { sftp, _ in try await sftp.upload(local: fileURL.path, path: path) }
         return try await item(.init(path))
     }
 
@@ -180,13 +179,13 @@ final class FileProviderExtension: NSFileProviderExtension, @unchecked Sendable 
     override func deleteItem(withIdentifier itemIdentifier: NSFileProviderItemIdentifier) async throws {
         let path = itemIdentifier.rawValue
         await uploads.drop(path)
-        try await run { sftp, _ in try await sftp.removeAll(path) }
+        try await run { sftp, _ in try await sftp.removeAll(path: path) }
         if let url = urlForItem(withPersistentIdentifier: itemIdentifier) { try? FileManager.default.removeItem(at: url) }
     }
 
     /// Items are identified by path, so a move gives the item a new identifier.
     private func move(_ from: String, to: String) async throws -> NSFileProviderItem {
-        try await run { sftp, _ in try await sftp.rename(from, to: to) }
+        try await run { sftp, _ in try await sftp.rename(from: from, to: to) }
         await uploads.move(from, to: to)
         flushUploads()
         if let old = urlForItem(withPersistentIdentifier: .init(from)),
@@ -212,7 +211,7 @@ final class FileProviderExtension: NSFileProviderExtension, @unchecked Sendable 
     fileprivate func list(_ container: NSFileProviderItemIdentifier) async throws -> [Item] {
         try await run { sftp, root in
             let dir = container == .rootContainer ? root : container.rawValue
-            return try await sftp.list(dir).map { Item(path: join(dir, $0.name), root: root, attrs: $0.attrs) }
+            return try await sftp.list(path: dir).map { Item(path: join(dir, $0.name), root: root, attrs: $0.attrs) }
         }
     }
 }
@@ -255,9 +254,9 @@ final class Item: NSObject, NSFileProviderItem, @unchecked Sendable {
     let itemIdentifier: NSFileProviderItemIdentifier
     let parentItemIdentifier: NSFileProviderItemIdentifier
     let filename: String
-    let attrs: SFTPAttrs
+    let attrs: Attrs
 
-    init(path: String, root: String, attrs: SFTPAttrs) {
+    init(path: String, root: String, attrs: Attrs) {
         let parent = (path as NSString).deletingLastPathComponent
         itemIdentifier = path == root ? .rootContainer : .init(path)
         parentItemIdentifier = parent == root || path == root ? .rootContainer : .init(parent)
@@ -345,27 +344,27 @@ actor Uploads {
 
 /// One sftp session per domain, opened on first use and reopened once it drops.
 actor Remote {
-    private var session: Task<(SFTPClient, String), Error>?
+    private var session: Task<(Session, String), Error>?
 
-    func run<T: Sendable>(_ id: String, _ body: @Sendable (SFTPClient, String) async throws -> T) async throws -> T {
+    func run<T: Sendable>(_ id: String, _ body: @Sendable (Session, String) async throws -> T) async throws -> T {
         let (sftp, root) = try await connect(id)
         do {
             return try await body(sftp, root)
-        } catch where !sftp.isActive {
+        } catch where !sftp.isActive() {
             let (sftp, root) = try await connect(id)
             return try await body(sftp, root)
         }
     }
 
-    private func connect(_ id: String) async throws -> (SFTPClient, String) {
-        if let session, let result = try? await session.value, result.0.isActive { return result }
+    private func connect(_ id: String) async throws -> (Session, String) {
+        if let session, let result = try? await session.value, result.0.isActive() { return result }
         let task = Task {
             let config = Store.load()
             guard let c = config.connections.first(where: { $0.id.uuidString == id }) else {
                 throw NSFileProviderError(.noSuchItem)
             }
-            let sftp = try await c.connect(config.key(for: c)).sftp
-            return (sftp, try await sftp.realpath(c.directory))
+            let sftp = try await c.connect(config.key(for: c))
+            return (sftp, try await sftp.realpath(path: c.directory))
         }
         session = task
         return try await task.value

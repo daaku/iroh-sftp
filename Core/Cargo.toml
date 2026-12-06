@@ -1,0 +1,25 @@
+[workspace]
+members = ["bindgen"]
+
+[package]
+name = "irohsftp"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[lib]
+crate-type = ["staticlib", "lib"]
+
+[dependencies]
+iroh = "1.6"
+russh = { version = "0.66.1", default-features = false, features = ["kex-mlkem", "key-mldsa", "cipher-aes-gcm", "ring"] }
+russh-sftp = "4"
+uniffi = "0.33"
+tokio = { version = "1", features = ["rt-multi-thread", "fs", "io-util", "sync"] }
+futures = "0.3"
+thiserror = "2"
+rand = "0.10"
+
+[profile.release]
+lto = true
+codegen-units = 1

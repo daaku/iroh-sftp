@@ -16,7 +16,7 @@ final class Model {
     init() {
         // First launch: create the default key and drop any Files locations left from older versions.
         if config.keys.isEmpty {
-            _ = newKey("Default", .p384)
+            _ = newKey("Default")
             save()
         }
     }
@@ -80,9 +80,9 @@ final class Model {
         }
     }
 
-    func newKey(_ name: String, _ type: KeyType) -> SSHKey? {
+    func newKey(_ name: String) -> SSHKey? {
         do {
-            let key = try Keys.generate(name, type)
+            let key = try Keys.generate(name)
             config.keys.append(key)
             write()
             return key
@@ -227,10 +227,8 @@ struct ConnectionEditor: View {
                     ForEach(model.config.keys) { Text($0.name).tag(Optional($0.id)) }
                 }
                 if let key = try? model.config.key(for: c) { PublicKeyRows(key: key) }
-                Menu("Generate Key for This Connection", systemImage: "key") {
-                    ForEach(KeyType.allCases, id: \.self) { type in
-                        Button(type.label) { if let key = model.newKey(c.title, type) { c.keyID = key.id } }
-                    }
+                Button("Generate Key for This Connection", systemImage: "key") {
+                    if let key = model.newKey(c.title) { c.keyID = key.id }
                 }
             } header: {
                 Text("Key")
@@ -282,13 +280,13 @@ struct ConnectionEditor: View {
         watch = Task {
             defer { testing = false }
             do {
-                guard let key else { throw SSHError("no key selected") }
+                guard let key else { throw SftpError.Failure(message: "no key selected") }
                 let start = ContinuousClock.now
-                let (sftp, iroh) = try await c.connect(key)
+                let session = try await c.connect(key)
                 do {
-                    let dir = try await sftp.realpath(c.directory)
-                    let count = try await sftp.list(dir).count
-                    self.c.hostKey = sftp.hostKey
+                    let dir = try await session.realpath(path: c.directory)
+                    let count = try await session.list(path: dir).count
+                    self.c.hostKey = session.hostKey()
                     let time = (ContinuousClock.now - start).formatted(.units(allowed: [.seconds, .milliseconds]))
                     status = "Connected in \(time). \(dir) has \(count) items."
                 } catch {
@@ -296,11 +294,11 @@ struct ConnectionEditor: View {
                 }
                 testing = false
                 for _ in 0..<30 where !Task.isCancelled {
-                    paths = iroh.pathSummary
-                    direct = iroh.isDirect
+                    paths = session.pathSummary
+                    direct = session.isDirect
                     try? await Task.sleep(for: .seconds(1))
                 }
-                await sftp.close()
+                await session.close()
             } catch {
                 status = "Failed: \(error.localizedDescription)"
             }
@@ -320,7 +318,7 @@ struct KeyList: View {
                     NavigationLink(value: Route.key(key.id)) {
                         VStack(alignment: .leading) {
                             Text(key.name)
-                            Text("\(key.type.label), used by \(users) connection\(users == 1 ? "" : "s")")
+                            Text("Used by \(users) connection\(users == 1 ? "" : "s")")
                                 .font(.caption).foregroundStyle(.secondary)
                         }
                     }
@@ -335,14 +333,8 @@ struct KeyList: View {
         }
         .navigationTitle("Keys")
         .toolbar {
-            Menu("Add", systemImage: "plus") {
-                ForEach(KeyType.allCases, id: \.self) { type in
-                    Button(type.label) {
-                        if let key = model.newKey("Key \(model.config.keys.count + 1)", type) {
-                            path.append(.key(key.id))
-                        }
-                    }
-                }
+            Button("Add", systemImage: "plus") {
+                if let key = model.newKey("Key \(model.config.keys.count + 1)") { path.append(.key(key.id)) }
             }
         }
     }
@@ -356,7 +348,7 @@ struct KeyEditor: View {
         Form {
             Section {
                 TextField("Name", text: $k.name)
-                LabeledContent("Type", value: k.type.label)
+                LabeledContent("Type", value: "ML-DSA-44 + Ed25519")
             }
             Section("Public Key") { PublicKeyRows(key: k) }
             let users = model.users(of: k)
