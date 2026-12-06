@@ -364,12 +364,23 @@ struct KeyEditor: View {
 
 struct PublicKeyRows: View {
     let key: SSHKey
+    @State private var copied = false
 
     var body: some View {
         if let publicKey = Keys.publicKey(key) {
             Text(publicKey).font(.caption.monospaced()).textSelection(.enabled)
             ShareLink(item: publicKey)
-            Button("Copy Public Key", systemImage: "doc.on.doc") { UIPasteboard.general.string = publicKey }
+            // The label briefly confirms the copy, with a haptic tap.
+            Button(copied ? "Copied" : "Copy Public Key", systemImage: copied ? "checkmark" : "doc.on.doc") {
+                UIPasteboard.general.string = publicKey
+                copied = true
+            }
+            .sensoryFeedback(.success, trigger: copied) { _, new in new }
+            .task(id: copied) {
+                guard copied else { return }
+                try? await Task.sleep(for: .seconds(2))
+                copied = false
+            }
         } else {
             Text("Missing from the keychain.").foregroundStyle(.secondary)
         }
