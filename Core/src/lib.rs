@@ -304,7 +304,8 @@ impl Session {
         .await
     }
 
-    /// Downloads to a local file, with many reads in flight.
+    /// Downloads to a local file, with many reads in flight. Whatever the local file already holds
+    /// is taken as the start of the remote one, so an interrupted download resumes where it stopped.
     pub async fn download(self: Arc<Self>, path: String, local: String) -> Result<(), SftpError> {
         spawn(async move {
             let handle = self
@@ -381,14 +382,23 @@ impl Session {
     }
 
     async fn download_handle(&self, handle: &SftpHandle, local: &str) -> Result<(), SftpError> {
+        let io = |e: std::io::Error| SftpError::Failure { message: e.to_string() };
         let size = self.sftp.fstat(handle).await?.attrs.size.unwrap_or(0);
-        let mut file = tokio::fs::File::create(local)
+        let mut file = tokio::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(local)
             .await
-            .map_err(|e| SftpError::Failure { message: e.to_string() })?;
-        let mut reads = stream::iter((0..size).step_by(CHUNK as usize))
+            .map_err(io)?;
+        let mut start = file.metadata().await.map_err(io)?.len();
+        if start > size {
+            file.set_len(0).await.map_err(io)?;
+            start = 0;
+        }
+        let mut reads = stream::iter((start..size).step_by(CHUNK as usize))
             .map(|offset| async move { (offset, self.sftp.read(handle, offset, CHUNK).await) })
             .buffered(IN_FLIGHT);
-        let mut offset = 0;
+        let mut offset = start;
         while let Some((at, result)) = reads.next().await {
             let mut data = match result {
                 Ok(d) => d.data,

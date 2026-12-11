@@ -93,6 +93,56 @@ enum Store {
     }
 }
 
+/// Files the extension keeps on the device: downloads, at their server path under each domain's
+/// storage, and interrupted downloads waiting to resume. Saved files not yet uploaded are kept apart.
+enum Cache {
+    static var group: URL { Store.url.deletingLastPathComponent() }
+    static var storage: URL { NSFileProviderManager.default.documentStorageURL }
+    static var partials: URL { group.appending(path: "Partial") }
+
+    static func uploads(_ domain: String) -> URL { group.appending(path: "uploads-\(domain).json") }
+
+    /// Bytes on disk, apart from saved files not yet uploaded.
+    static func size() -> Int64 {
+        let keep = pending()
+        return files().reduce(0) { total, url in
+            guard !keep.contains(url.resolvingSymlinksInPath().path),
+                let size = try? url.resourceValues(forKeys: [.totalFileAllocatedSizeKey]).totalFileAllocatedSize
+            else { return total }
+            return total + Int64(size)
+        }
+    }
+
+    /// Removes everything but saved files not yet uploaded: they download again when next opened.
+    static func clear() {
+        let keep = pending()
+        for url in files() where !keep.contains(url.resolvingSymlinksInPath().path) {
+            try? FileManager.default.removeItem(at: url)
+        }
+        try? FileManager.default.removeItem(at: partials)
+    }
+
+    private static func files() -> [URL] {
+        [storage, partials].flatMap { dir in
+            (FileManager.default.enumerator(at: dir, includingPropertiesForKeys: [.isRegularFileKey])?.allObjects
+                as? [URL] ?? []).filter { (try? $0.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true }
+        }
+    }
+
+    private static func pending() -> Set<String> {
+        let lists = (try? FileManager.default.contentsOfDirectory(at: group, includingPropertiesForKeys: nil)) ?? []
+        return Set(
+            lists.filter { $0.lastPathComponent.hasPrefix("uploads-") }.flatMap { list in
+                let domain = list.deletingPathExtension().lastPathComponent.dropFirst("uploads-".count)
+                let paths = (try? JSONDecoder().decode([String].self, from: Data(contentsOf: list))) ?? []
+                return paths.map {
+                    storage.appending(path: String(domain)).appending(path: String($0.dropFirst()))
+                        .resolvingSymlinksInPath().path
+                }
+            })
+    }
+}
+
 /// Private keys live in the keychain shared through the app group, in OpenSSH format.
 enum Keys {
     static func generate(_ name: String) throws -> SSHKey {

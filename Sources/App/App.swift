@@ -111,6 +111,11 @@ struct Root: View {
     @State private var model = Model()
     @State private var path: [Route] = []
     @State private var importing = false
+    @State private var downloaded: Int64?
+    @State private var clearing = false
+    @Environment(\.scenePhase) private var phase
+
+    private func measure() async { downloaded = await Task.detached { Cache.size() }.value }
 
     var body: some View {
         NavigationStack(path: $path) {
@@ -133,7 +138,22 @@ struct Root: View {
                 Section {
                     NavigationLink(value: Route.keys) { Label("Keys", systemImage: "key") }
                 }
+                Section {
+                    Button("Clear Downloads", systemImage: "trash", role: .destructive) { clearing = true }
+                        .badge(downloaded.map { Text($0, format: .byteCount(style: .file)) })
+                        .confirmationDialog("Clear Downloads?", isPresented: $clearing) {
+                            Button("Clear Downloads", role: .destructive) {
+                                Task {
+                                    await Task.detached { Cache.clear() }.value
+                                    await measure()
+                                }
+                            }
+                        }
+                } footer: {
+                    Text("Files downloaded from your servers, kept until cleared. Saved files not yet uploaded are kept.")
+                }
             }
+            .task(id: phase) { if phase == .active { await measure() } }
             .navigationTitle("iroh sftp")
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {

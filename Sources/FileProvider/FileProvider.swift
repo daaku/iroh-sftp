@@ -1,3 +1,4 @@
+import CryptoKit
 @preconcurrency import FileProvider
 import UniformTypeIdentifiers
 import os
@@ -8,14 +9,20 @@ private let log = Logger(subsystem: "iroh-sftp", category: "FileProvider")
 /// and file contents are downloaded when opened and uploaded when saved.
 final class FileProviderExtension: NSFileProviderExtension, @unchecked Sendable {
     private let remote = Remote()
+    private let downloads = Downloads()
     private let lock = NSLock()
     private var queue: Uploads?
+
+    override init() {
+        _ = clearTemporary
+        super.init()
+    }
 
     private var uploads: Uploads {
         lock.withLock {
             if let queue { return queue }
             let id = domain?.identifier.rawValue ?? "default"
-            let queue = Uploads(list: Store.url.deletingLastPathComponent().appending(path: "uploads-\(id).json"))
+            let queue = Uploads(list: Cache.uploads(id))
             self.queue = queue
             return queue
         }
@@ -124,25 +131,29 @@ final class FileProviderExtension: NSFileProviderExtension, @unchecked Sendable 
     }
 
     private func provide(_ path: String, at url: URL) async throws {
-        try await run { sftp, _ in
-            let attrs = try await sftp.stat(path: path)
-            if attrs.isDir {
-                return try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
-            }
-            let local = try? FileManager.default.attributesOfItem(atPath: url.path)
-            log.notice("providing \(path, privacy: .public), \(attrs.size ?? 0) bytes")
-            if let local, (local[.size] as? NSNumber)?.uint64Value == attrs.size,
-                (local[.modificationDate] as? Date) == attrs.modified
-            {
-                return
-            }
-            let temp = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
-            defer { try? FileManager.default.removeItem(at: temp) }
-            try await sftp.download(path: path, local: temp.path)
+        let attrs = try await run { sftp, _ in try await sftp.stat(path: path) }
+        if attrs.isDir { return try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true) }
+        let local = try? FileManager.default.attributesOfItem(atPath: url.path)
+        if let local, (local[.size] as? NSNumber)?.uint64Value == attrs.size,
+            (local[.modificationDate] as? Date) == attrs.modified
+        {
+            return
+        }
+        // Kept when a download fails, so the next try resumes it; named for the server's version
+        // of the file, so a changed file starts afresh.
+        let version = Data("\(path)\n\(attrs.size ?? 0)\n\(attrs.mtime ?? 0)".utf8)
+        let partial = Cache.partials.appending(
+            path: SHA256.hash(data: version).map { String(format: "%02x", $0) }.joined())
+        // Asked for again while downloading: wait for the same download rather than start another.
+        try await downloads.once(partial.path) { [self] in
+            try FileManager.default.createDirectory(at: Cache.partials, withIntermediateDirectories: true)
+            let have = (try? FileManager.default.attributesOfItem(atPath: partial.path)[.size] as? NSNumber)?.uint64Value
+            log.notice("providing \(path, privacy: .public), \(attrs.size ?? 0) bytes, from \(have ?? 0)")
+            try await run { sftp, _ in try await sftp.download(path: path, local: partial.path) }
             if let modified = attrs.modified {
-                try FileManager.default.setAttributes([.modificationDate: modified], ofItemAtPath: temp.path)
+                try FileManager.default.setAttributes([.modificationDate: modified], ofItemAtPath: partial.path)
             }
-            _ = try FileManager.default.replaceItemAt(url, withItemAt: temp)
+            _ = try FileManager.default.replaceItemAt(url, withItemAt: partial)
         }
     }
 
@@ -160,6 +171,7 @@ final class FileProviderExtension: NSFileProviderExtension, @unchecked Sendable 
         let uploads = uploads
         Task {
             if await uploads.isPending(id.rawValue) { return }
+            log.notice("stopped providing \(id.rawValue, privacy: .public)")
             try? FileManager.default.removeItem(at: url)
             try? await providePlaceholder(at: url)
         }
@@ -266,7 +278,14 @@ final class Enumerator: NSObject, NSFileProviderEnumerator, @unchecked Sendable 
         }
     }
 
+    /// Files asks for changes about twice a second while it shows a folder with a download in
+    /// progress: a listing younger than a few seconds is taken as current, saving the server the work.
     func enumerateChanges(for observer: NSFileProviderChangeObserver, from anchor: NSFileProviderSyncAnchor) {
+        if let listed = try? Date(String(decoding: anchor.rawValue, as: UTF8.self), strategy: .iso8601),
+            Date.now.timeIntervalSince(listed) < 5
+        {
+            return observer.finishEnumeratingChanges(upTo: anchor, moreComing: false)
+        }
         observer.finishEnumeratingWithError(NSFileProviderError(.syncAnchorExpired))
     }
 
@@ -366,6 +385,28 @@ actor Uploads {
         try? JSONEncoder().encode(pending).write(to: list, options: .atomic)
     }
 }
+
+/// One download at a time per key, with later callers waiting on the one under way.
+actor Downloads {
+    private var running: [String: Task<Void, Error>] = [:]
+
+    func once(_ key: String, _ body: @escaping @Sendable () async throws -> Void) async throws {
+        if let task = running[key] { return try await task.value }
+        let task = Task { try await body() }
+        running[key] = task
+        defer { running[key] = nil }
+        try await task.value
+    }
+}
+
+/// Downloads went to the extension's temporary folder before they resumed: any left there by an
+/// extension stopped mid-download are removed, once per process.
+private let clearTemporary: Void = {
+    let tmp = FileManager.default.temporaryDirectory
+    for url in (try? FileManager.default.contentsOfDirectory(at: tmp, includingPropertiesForKeys: nil)) ?? [] {
+        try? FileManager.default.removeItem(at: url)
+    }
+}()
 
 /// One sftp session per domain, opened on first use and reopened once it drops.
 actor Remote {
