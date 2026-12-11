@@ -1,5 +1,8 @@
 @preconcurrency import FileProvider
 import UniformTypeIdentifiers
+import os
+
+private let log = Logger(subsystem: "iroh-sftp", category: "FileProvider")
 
 /// Serves one connection's files, always straight from the server: listings are never cached,
 /// and file contents are downloaded when opened and uploaded when saved.
@@ -78,11 +81,21 @@ final class FileProviderExtension: NSFileProviderExtension, @unchecked Sendable 
     }
 
     override func persistentIdentifierForItem(at url: URL) -> NSFileProviderItemIdentifier? {
-        let base = storage.pathComponents
-        let parts = url.resolvingSymlinksInPath().pathComponents
-        guard parts.starts(with: base) else { return nil }
+        let base = components(storage)
+        let parts = components(url)
+        guard parts.starts(with: base) else {
+            log.error("\(url.path, privacy: .public) is outside \(self.storage.path, privacy: .public)")
+            return nil
+        }
         let rest = parts.dropFirst(base.count)
         return rest.isEmpty ? .rootContainer : .init("/" + rest.joined(separator: "/"))
+    }
+
+    /// Path components without a leading /private: resolving symlinks drops it only from paths that
+    /// exist, so a file not yet downloaded came through as /private/var/… and matched nothing.
+    private func components(_ url: URL) -> [String] {
+        let parts = url.standardizedFileURL.pathComponents
+        return parts.count > 1 && parts[1] == "private" ? [parts[0]] + parts.dropFirst(2) : parts
     }
 
     override func providePlaceholder(at url: URL) async throws {
@@ -100,12 +113,24 @@ final class FileProviderExtension: NSFileProviderExtension, @unchecked Sendable 
         // The local copy has changes the server doesn't have yet.
         if await uploads.isPending(path) { return }
         try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        let start = Date.now
+        do {
+            try await provide(path, at: url)
+            log.notice("provided \(path, privacy: .public) in \(Date.now.timeIntervalSince(start))s")
+        } catch {
+            log.error("providing \(path, privacy: .public) failed after \(Date.now.timeIntervalSince(start))s: \(String(describing: error), privacy: .public)")
+            throw error
+        }
+    }
+
+    private func provide(_ path: String, at url: URL) async throws {
         try await run { sftp, _ in
             let attrs = try await sftp.stat(path: path)
             if attrs.isDir {
                 return try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
             }
             let local = try? FileManager.default.attributesOfItem(atPath: url.path)
+            log.notice("providing \(path, privacy: .public), \(attrs.size ?? 0) bytes")
             if let local, (local[.size] as? NSNumber)?.uint64Value == attrs.size,
                 (local[.modificationDate] as? Date) == attrs.modified
             {
